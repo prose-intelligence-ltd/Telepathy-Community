@@ -1,44 +1,62 @@
-# CANONICAL security-suite caller stub.
+# Security checks for this public repository.
 #
-# Every repository's .github/workflows/security-suite.yml must be byte-identical to this
-# file. org_audit.py asserts that nightly; divergence is a finding.
+# GitHub does not let a public repository call a reusable workflow that lives in a private
+# repository, so the shared suite cannot run here and every run used to fail at startup with
+# no jobs. This workflow runs the two checks that fit the code in this repository, using
+# public tools only. Each job name below is the status check the branch ruleset requires.
 #
-# There is deliberately NO `permissions:` block. The suite's jobs need nothing above the
-# org default (`read`). A block here would be the drift vector it was before: it was
-# hand-copied, 11 variants appeared across 22 repos, and the repos that missed it failed
-# at workflow STARTUP — posting no checks, so PRs went green with the security gate
-# silently not running. If a future suite job needs a wider scope, fix the job; do not
-# reintroduce the block.
+# gitleaks  scans the full git history for committed secrets and fails on any finding.
+# semgrep   scans the tree and fails on any finding at ERROR severity. Findings at lower
+#           severities are reported in the log but do not fail the job.
 #
-# `published` is in the push filter because telepathydb's default branch is `published`
-# rather than `main`. Listing both keeps this file identical everywhere, which is the
-# property the drift check depends on.
-#
-# There is deliberately NO `schedule:`. Every job in this suite is CHANGE-measuring — it
-# scans the calling repo's own tree — so a nightly run on an unchanged repo re-reports
-# yesterday's verdict. With nine repos red that produced ~160 failure notifications a
-# fortnight, 36% of all CI failure noise in the org, none of it new information. A
-# recurring reminder is not a signal, and it drowns the runs that are.
-#
-# The WORLD-measuring assurance the nightly appeared to provide is real, and is covered
-# properly by `org-audit` in this repo: it enumerates the estate nightly and fails on
-# drift in secret scanning, push protection and caller stubs. That is the correct
-# placement per FAILURE_POLICY — change-measuring at PR, world-measuring on a schedule.
+# There is no Terraform, Kubernetes or CloudFormation in this repository, so no IaC check
+# runs. A job is added only when it performs a check this tree needs.
 
 name: security-suite
 
 on:
   pull_request:
   push:
-    branches: [ main, published ]
+    branches: [ main ]
   workflow_dispatch: {}
 
+permissions:
+  contents: read
+
+env:
+  GITLEAKS_VERSION: 8.30.1
+  GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+  # semgrep/semgrep 1.188.0, pinned by digest.
+  SEMGREP_IMAGE: semgrep/semgrep@sha256:6b9720fe4840fd9469f9189ce61a8cfa5ff6200c786e7ef5a822c3ec58f880c8
+
 jobs:
-  security-suite:
-    uses: prose-intelligence-ltd/.github/.github/workflows/security-suite.yml@main
-    with:
-      caller_repo: ${{ github.repository }}
-      directory: .
-      threat_model_path: docs/threat-model.md
-      checkov_framework: terraform,kubernetes,cloudformation
-      semgrep_config: p/ci
+  gitleaks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install gitleaks (checksum verified)
+        run: |
+          curl -fsSL -o gitleaks.tar.gz \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  gitleaks.tar.gz" | sha256sum --check --strict
+          mkdir -p "${RUNNER_TEMP}/gitleaks"
+          tar -xzf gitleaks.tar.gz -C "${RUNNER_TEMP}/gitleaks" gitleaks
+      - name: Scan full history
+        run: '"${RUNNER_TEMP}/gitleaks/gitleaks" git --no-banner --redact --exit-code 1 .'
+
+  semgrep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Scan, failing on ERROR severity
+        run: |
+          docker run --rm -v "${GITHUB_WORKSPACE}:/src" -w /src "${SEMGREP_IMAGE}" \
+            semgrep scan --config p/ci --config p/python --metrics=off \
+            --error --severity ERROR .
