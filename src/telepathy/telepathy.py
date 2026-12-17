@@ -32,7 +32,11 @@ from src.telepathy.utils import (
 
 from telethon.tl.functions.messages import GetHistoryRequest, GetDialogsRequest
 from telethon.tl.types.messages import Messages
-from telethon.errors import SessionPasswordNeededError, ChannelPrivateError
+from telethon.errors import (
+    SessionPasswordNeededError,
+    ChannelPrivateError,
+    FloodWaitError,
+)
 from telethon.tl.types import (
     InputPeerEmpty,
     PeerUser,
@@ -68,6 +72,12 @@ try:
 """
 
 
+async def wait_out_flood(error):
+    seconds = getattr(error, "seconds", 0) + 1
+    print(" [!] Telegram flood-wait: sleeping {} seconds then retrying".format(seconds))
+    await asyncio.sleep(seconds)
+
+
 class Group_Chat_Analisys:
 
     save_directory = None
@@ -82,6 +92,10 @@ class Group_Chat_Analisys:
     reply_memberlist_filename = None
     history = None
     history_count = 0
+    dropped_count = 0
+    flood_wait_count = 0
+    entity_error = None
+    truncated = False
 
     _target = None
     _target_entity = None
@@ -174,52 +188,75 @@ class Group_Chat_Analisys:
                 alphanumeric += character
         return alphanumeric
 
+    async def _get_entity(self, ident):
+        while True:
+            try:
+                return await self.client.get_entity(ident)
+            except FloodWaitError as fw:
+                self.flood_wait_count += 1
+                await wait_out_flood(fw)
+
+    def report_partial(self):
+        partial = bool(self.dropped_count or self.truncated)
+        if partial:
+            color_print_green(
+                " [!] PARTIAL archive: ",
+                "{} item(s) skipped on errors, {} flood-wait(s) waited out, "
+                "member limit hit: {}".format(
+                    self.dropped_count, self.flood_wait_count, self.truncated
+                ),
+            )
+        return partial
+
     async def retrieve_entity(self, _target):
         current_entity = None
         target = None
         try:
-            current_entity = await self.client.get_entity(_target)
+            current_entity = await self._get_entity(_target)
             target = _target
         except Exception as exx:
+            self.entity_error = exx
             try:
-                current_entity = await self.client.get_entity(int(_target))
+                current_entity = await self._get_entity(int(_target))
                 target = int(_target)
-            except:
-                pass
-            pass
+            except Exception as exx:
+                self.entity_error = exx
         if not current_entity:
             try:
-                current_entity = await self.client.get_entity(PeerChannel(_target))
+                current_entity = await self._get_entity(PeerChannel(_target))
                 target = _target
             except Exception as exx:
-                pass
+                self.entity_error = exx
         if not current_entity:
             try:
-                current_entity = await self.client.get_entity(PeerChat(_target))
+                current_entity = await self._get_entity(PeerChat(_target))
                 target = _target
             except Exception as exx:
-                pass
-        if type(target) is int and current_entity.username:
+                self.entity_error = exx
+        if current_entity and type(target) is int and current_entity.username:
             target = current_entity.username
         return current_entity, target
 
     async def looking_for_members(self, _target):
         members = []
-        members_df = None
-        all_participants = await self.client.get_participants(_target, limit=5000)
+        limit = 5000
+        all_participants = await self.client.get_participants(_target, limit=limit)
 
         for user in all_participants:
-            members_df = pd.DataFrame(
-                members,
-                columns=[
-                    "Username",
-                    "Full name",
-                    "User ID",
-                    "Phone number",
-                    "Group name",
-                ],
-            )
             members.append(populate_user(user, _target))
+        members_df = pd.DataFrame(
+            members,
+            columns=[
+                "Username",
+                "Full name",
+                "User ID",
+                "Phone number",
+                "Group name",
+            ],
+        )
+        assert len(members_df) == len(all_participants)
+        if len(all_participants) >= limit:
+            self.truncated = True
         return members_df, all_participants
 
     async def retrieve_memberlist(self):
@@ -366,7 +403,8 @@ class Group_Chat_Analisys:
         try:
             _entitydetails = await self.retrieve_entity_info(_handle)
         except Exception as exx:
-            pass
+            self.entity_error = exx
+            raise
 
         self._entity = _entitydetails["entity"]
         self._total_participants = _entitydetails["total_participants"]
@@ -578,6 +616,7 @@ class Group_Chat_Analisys:
             print_shell(print_flag, self._entity)
             self.telepathy_log_run()
             await self.process_group_channel_messages(self._target)
+            self.report_partial()
 
     async def f_export(self):
         exports = []
@@ -742,7 +781,7 @@ class Group_Chat_Analisys:
                         try:
                             f_from_id = message.forward.original_fwd.from_id
                             if f_from_id is not None:
-                                ent = await self.client.get_entity(f_from_id)
+                                ent = await self._get_entity(f_from_id)
                                 username = ent.username
                                 timestamp = parse_tg_date(message.date)["timestamp"]
 
@@ -751,7 +790,7 @@ class Group_Chat_Analisys:
                                 if self._chat_type != "Channel":
                                     if substring in string:
                                         user_id = re.sub("[^0-9]", "", string)
-                                        user_id = await self.client.get_entity(
+                                        user_id = await self._get_entity(
                                             PeerUser(int(user_id))
                                         )
                                         user_id = str(user_id)
@@ -790,9 +829,12 @@ class Group_Chat_Analisys:
                                 )
 
                         except Exception as e:
-                            if e is ChannelPrivateError:
+                            if isinstance(e, ChannelPrivateError):
                                 private_count += 1
                                 print("Private channel")
+                            else:
+                                self.dropped_count += 1
+                                print("An exception occurred.", e)
                             continue
 
                         time.sleep(0.5)
@@ -1281,11 +1323,19 @@ class Group_Chat_Analisys:
                                         private_count += 1
                                         continue
 
+                                    except FloodWaitError as e:
+                                        self.dropped_count += 1
+                                        self.flood_wait_count += 1
+                                        await wait_out_flood(e)
+                                        continue
+
                                     except Exception as e:
+                                        self.dropped_count += 1
                                         print("An exception occurred.", e)
                                         continue
 
                             except Exception as e:
+                                self.dropped_count += 1
                                 print("An exception occurred.", e)
 
                         else:
@@ -1784,20 +1834,32 @@ class Telepathy_cli:
             )
         )
 
+        unparsed = 0
         for user in result.updates[0].peers:
             try:
                 ID = 0
                 distance = 0
                 if hasattr(user, "peer"):
                     ID = user.peer.user_id
+                else:
+                    unparsed += 1
+                    continue
 
                 if hasattr(user, "distance"):
                     distance = user.distance
 
                 locations_list.append([ID, distance])
                 l_save_list.append([ID, distance, latitude, longitude, self.filetime])
-            except:
-                pass
+            except Exception:
+                unparsed += 1
+
+        if unparsed:
+            color_print_green(
+                " [!] PARTIAL result: ",
+                "{} nearby user(s) could not be parsed and are not listed".format(
+                    unparsed
+                ),
+            )
 
         user_df = pd.DataFrame(locations_list, columns=["User_ID", "Distance"])
 
